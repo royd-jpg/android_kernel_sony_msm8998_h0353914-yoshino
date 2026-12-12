@@ -40,7 +40,11 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), royd-jpg/
 # The resolved revision is logged, stored beside the toolchain (so a cache hit stays coherent) and flagged for pinning.
 # An explicit clang22_sha256 makes a mismatch fatal instead of falling through.
 #
-# INPUT BUDGET: 23 workflow_dispatch inputs, deliberately under the 25 ceiling. Anything that is a build-time constant (SUSFS / ksu_susfs pins,
+# NEUTRON: toolchain=neutron installs a build from Neutron-Toolchains/clang-build-catalogue. The tag is the neutron_tag input (DDMMYYYY, e.g. 06092026), or the
+# catalogue's latest.txt when it is empty. The clang version and the archive sha256 are read from <tag>-info.txt; a sha256 mismatch is fatal. `neutron19` stays a
+# separate, pinned entry (10032024).
+#
+# INPUT BUDGET: 24 workflow_dispatch inputs, deliberately under the 25 ceiling. Anything that is a build-time constant (SUSFS / ksu_susfs pins,
 # feature pins) lives in `env` and is bumped by editing the file, not by a run-time form field. Add a new input only by converting an existing one first.
 #
 # EVIDENCE STANDARD: compile level (per-object, clang 18 on a scratch copy) plus the compile/link/config gates below.
@@ -125,7 +129,7 @@ on:
           - thin
           - none
       toolchain:
-        description: 'Toolchain (aosp = AOSP clang r547379 / Clang 20, aosp19 = AOSP clang r536225, clang-22.0.2-r596125 = clang 22.0.2, revision auto-resolved)'
+        description: 'Toolchain (aosp = AOSP clang r547379 / Clang 20, aosp19 = AOSP clang r536225, clang-22.0.2-r596125 = clang 22.0.2, revision auto-resolved, neutron = Neutron clang (latest, or neutron_tag), neutron19 = Neutron 10032024)'
         required: true
         default: 'aosp'
         type: choice
@@ -133,11 +137,17 @@ on:
           - aosp
           - aosp19
           - clang-22.0.2-r596125
+          - neutron
           - neutron19
           - weebx
           - zyc_stable
       clang22_sha256:
         description: 'Optional SHA256 of the clang 22 archive; when supplied only the CLANG22_URL / pinned archive is accepted and a mismatch is fatal'
+        required: false
+        default: ''
+        type: string
+      neutron_tag:
+        description: 'Neutron build tag (DDMMYYYY, e.g. 06092026) when toolchain=neutron; empty = latest from the catalogue'
         required: false
         default: ''
         type: string
@@ -181,14 +191,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: aegis-mk2r4-${{ inputs.branch }}-${{ inputs.toolchain }}
+  group: aegis-mk2r4-${{ inputs.branch }}-${{ inputs.toolchain }}-${{ inputs.neutron_tag }}
   cancel-in-progress: true
 
 jobs:
   build:
     name: Aegis Mk2r4 yoshino/poplar / ${{ inputs.toolchain }}
-    # neutron19's clang-19 and the clang 22 prebuilt need GLIBC_2.38 (ubuntu-22.04 ships 2.35 -> binary cannot execute); only those move to 24.04.
-    runs-on: ${{ (inputs.toolchain == 'neutron19' || inputs.toolchain == 'clang-22.0.2-r596125') && 'ubuntu-24.04' || 'ubuntu-22.04' }}
+    # Neutron builds (neutron19 and the 2026 catalogue builds, which need GLIBC_2.38) and the clang 22 prebuilt cannot run on ubuntu-22.04 (glibc 2.35); only those move to 24.04.
+    runs-on: ${{ (inputs.toolchain == 'neutron' || inputs.toolchain == 'neutron19' || inputs.toolchain == 'clang-22.0.2-r596125') && 'ubuntu-24.04' || 'ubuntu-22.04' }}
     timeout-minutes: 180
     env:
       RELEASE: Mk2r4
@@ -232,6 +242,7 @@ jobs:
       FARYX_SHA: a9b98d40658ebcf97522a517b806b71b3415a150
       IN_TOOLCHAIN: ${{ inputs.toolchain }}
       IN_CLANG22_SHA256: ${{ inputs.clang22_sha256 }}
+      IN_NEUTRON_TAG: ${{ inputs.neutron_tag }}
       IN_BRAND: ${{ inputs.brand }}
       IN_CUSTOM_BRAND: ${{ inputs.custom_brand }}
       IN_BUILD_USER: ${{ inputs.build_user }}
@@ -253,6 +264,9 @@ jobs:
       CLANG_ARCHIVE: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main
       CLANG_LIST_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/refs/heads/main?format=JSON
       CLANG_REF: refs/heads/main
+      # Neutron catalogue: <tag>-info.txt / latest.txt (raw) and the release archives neutron-clang-<tag>.tar.zst.
+      NEUTRON_RAW: https://raw.githubusercontent.com/Neutron-Toolchains/clang-build-catalogue/main
+      NEUTRON_RELEASES: https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download
       NEUTRON19_URL: https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/10032024/neutron-clang-10032024.tar.zst
       WEEBX_URL: https://github.com/XSans0/WeebX-Clang/releases/download/WeebX-Clang-20.0.0git-release/WeebX-Clang-20.0.0git.tar.gz
       WEEBX_SHA256: a2ac878d7f26fc1ac7d90d1330e4e34b62676d3a2326673b78b7799e1d8a0a7c
@@ -275,7 +289,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$IN_TOOLCHAIN" =~ ^(aosp|aosp19|clang-22\.0\.2-r596125|neutron19|weebx|zyc_stable)$ ]] || { echo "::error::bad toolchain '$IN_TOOLCHAIN'"; exit 1; }
+          [[ "$IN_TOOLCHAIN" =~ ^(aosp|aosp19|clang-22\.0\.2-r596125|neutron|neutron19|weebx|zyc_stable)$ ]] || { echo "::error::bad toolchain '$IN_TOOLCHAIN'"; exit 1; }
           [[ "$IN_BUILD_USER" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad build_user '$IN_BUILD_USER'"; exit 1; }
           [[ "$IN_BUILD_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad build_host '$IN_BUILD_HOST'"; exit 1; }
           [[ "$IN_BUILD_VERSION" =~ ^[0-9]+$ ]] || { echo "::error::build_version must be digits"; exit 1; }
@@ -315,6 +329,10 @@ jobs:
               echo "::notice::clang22_sha256 pins one archive; it is validated against $CLANG_ARCHIVE/$CLANG22_REV.tar.gz and a mismatch is fatal"
             fi
             echo "::notice::clang 22 resolution order: CLANG22_URL -> CLANG22_REV ($CLANG22_REV) -> discovery over refs/heads/main (max $CLANG22_MAX_ATTEMPTS), each gated on 'clang version $CLANG22_VERSION'"
+          fi
+          [[ "$IN_NEUTRON_TAG" =~ ^([0-9]{8})?$ ]] || { echo "::error::neutron_tag must be a catalogue tag (8 digits, e.g. 06092026) or empty for the latest (got '$IN_NEUTRON_TAG')"; exit 1; }
+          if [ -n "$IN_NEUTRON_TAG" ] && [ "$IN_TOOLCHAIN" != "neutron" ]; then
+            echo "::warning::neutron_tag='$IN_NEUTRON_TAG' is ignored: toolchain is '$IN_TOOLCHAIN', not 'neutron'"
           fi
           echo "inputs OK"
 
@@ -469,6 +487,21 @@ jobs:
             clang-22.0.2-r596125)
               REV="$CLANG22_REV"
               KEY="tc-aosp-clang-$REV"
+              ;;
+            neutron)
+              TAG="$IN_NEUTRON_TAG"
+              if [ -z "$TAG" ]; then
+                TAG="$(curl -fsSL --retry 3 --connect-timeout 20 "$NEUTRON_RAW/latest.txt" | awk '/^\[tag\]/{getline; print; exit}' | tr -d '[:space:]' || true)"
+              fi
+              [[ "$TAG" =~ ^[0-9]{8}$ ]] || { echo "::error::could not resolve a Neutron tag (got '$TAG')"; exit 1; }
+              INFO="$(curl -fsSL --retry 3 --connect-timeout 20 "$NEUTRON_RAW/$TAG-info.txt" || true)"
+              [ -n "$INFO" ] || { echo "::error::no Neutron build '$TAG' in the catalogue ($NEUTRON_RAW/$TAG-info.txt not found)"; exit 1; }
+              NSHA="$(printf '%s\n' "$INFO" | awk '/^\[shasum\]/{getline; print; exit}' | tr -d '[:space:]')"
+              NVER="$(printf '%s\n' "$INFO" | awk '/^\[clang-ver\]/{getline; print; exit}' | tr -d '[:space:]')"
+              [[ "$NSHA" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::bad shasum in $TAG-info.txt ('$NSHA')"; exit 1; }
+              KEY="tc-neutron-$TAG"
+              { echo "NEUTRON_TAG=$TAG"; echo "NEUTRON_SHA256=$NSHA"; echo "NEUTRON_CLANG_VER=$NVER"; } >> "$GITHUB_ENV"
+              echo "neutron build $TAG: clang ${NVER:-?}, archive sha256 $NSHA"
               ;;
             neutron19) KEY="tc-neutron-10032024" ;;
             weebx)     KEY="tc-weebx-20.0.0git" ;;
@@ -631,6 +664,19 @@ jobs:
               fi
               [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
               ;;
+            neutron)
+              CLANG_ROOT="$TC/neutron"
+              if [ "$CACHED" != "true" ] || [ ! -x "$CLANG_ROOT/bin/clang" ]; then
+                rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
+                NURL="$NEUTRON_RELEASES/$NEUTRON_TAG/neutron-clang-$NEUTRON_TAG.tar.zst"
+                echo "fetching $NURL"
+                curl -fsSL --retry 3 --connect-timeout 20 "$NURL" -o "$TC/neutron.tar.zst"
+                echo "$NEUTRON_SHA256  $TC/neutron.tar.zst" | sha256sum -c -
+                tar --zstd -xf "$TC/neutron.tar.zst" -C "$CLANG_ROOT"
+                rm -f "$TC/neutron.tar.zst"
+              fi
+              [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
+              ;;
             neutron19)
               CLANG_ROOT="$TC/neutron"
               if [ "$CACHED" != "true" ] || [ ! -x "$CLANG_ROOT/bin/clang" ]; then
@@ -670,6 +716,14 @@ jobs:
               *"clang version $CLANG22_VERSION"*) ;;
               *"clang version ${CLANG22_VERSION%.*}."*) echo "::warning::clang reports '$VER_LINE', not exactly $CLANG22_VERSION" ;;
               *) echo "::error::clang at $CLANG_ROOT reports '$VER_LINE', expected 'clang version $CLANG22_VERSION'"; exit 1 ;;
+            esac
+          fi
+          if [ "$IN_TOOLCHAIN" = "neutron" ]; then
+            VER_LINE="$("$CLANG_ROOT/bin/clang" --version | head -n1)"
+            echo "neutron $NEUTRON_TAG version line: $VER_LINE"
+            case "$VER_LINE" in
+              *"clang version $NEUTRON_CLANG_VER"*) ;;
+              *) echo "::warning::clang reports '$VER_LINE'; the catalogue lists $NEUTRON_CLANG_VER for $NEUTRON_TAG" ;;
             esac
           fi
           echo "$CLANG_ROOT/bin" >> "$GITHUB_PATH"
@@ -1487,6 +1541,9 @@ jobs:
             echo "- toolchain: \`${TC_USED:-n/a}\` (requested \`$IN_TOOLCHAIN\`) at \`${CLANG_ROOT:-n/a}\`: $([ -x "${CLANG_ROOT:-/nonexistent}/bin/clang" ] && "$CLANG_ROOT/bin/clang" --version | head -n1 || echo n/a)"
             if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ] && [ -n "${CLANG_ROOT:-}" ] && [ "${CLANG_ROOT##*/}" != "clang-$CLANG22_REV" ]; then
               echo "  - pinned CLANG22_REV=$CLANG22_REV was unavailable; resolved \`${CLANG_ROOT##*/}\` — pin it in the env block"
+            fi
+            if [ "$IN_TOOLCHAIN" = "neutron" ]; then
+              echo "  - neutron build: \`${NEUTRON_TAG:-n/a}\` (clang \`${NEUTRON_CLANG_VER:-n/a}\`, archive sha256 \`${NEUTRON_SHA256:-n/a}\`)"
             fi
             echo "- defconfig: \`$IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS\`  dtb: \`$DTB_NAME\`  lto_mode: \`$LTO_MODE\`"
             echo "- KernelSU-Next: \`${KSUN_HEAD:-n/a}\` (\`${KSUN_DESCRIBE:-n/a}\`), hook mode Kprobes (the branch's own choice), preinit runner: \`$ENABLE_KSU_PREINIT\`"
