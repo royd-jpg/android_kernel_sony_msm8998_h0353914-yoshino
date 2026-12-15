@@ -72,12 +72,12 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), royd-jpg/
 # catalogue's latest.txt when it is empty. The clang version and the archive sha256 are read from <tag>-info.txt; a sha256 mismatch is fatal. `neutron19` stays a
 # separate, pinned entry (10032024).
 #
-# INPUT BUDGET: 24 workflow_dispatch inputs, deliberately under the 25 ceiling. Anything that is a build-time constant (SUSFS / ksu_susfs pins,
+# INPUT BUDGET: 25 workflow_dispatch inputs = the GitHub ceiling (enable_sched_debug took the last slot). Anything that is a build-time constant (SUSFS / ksu_susfs pins,
 # feature pins) lives in `env` and is bumped by editing the file, not by a run-time form field. Add a new input only by converting an existing one first.
 #
-# TCP BBR + SCHED DEBUG: always on, as env constants (ENABLE_BBR / ENABLE_SCHED_DEBUG) so the input budget stays at 24. Configure forces
+# TCP BBR + SCHED DEBUG: BBR is always on (env constant ENABLE_BBR); scheduler debug is the enable_sched_debug input. Configure forces
 #   TCP_CONG_ADVANCED, TCP_CONG_BBR, DEFAULT_BBR (DEFAULT_TCP_CONG="bbr"), NET_SCH_FQ and DEBUG_KERNEL, SCHED_DEBUG, SCHEDSTATS, DEBUG_FS,
-#   and fails the run if any of them is dropped by olddefconfig. SCHED_DEBUG/SCHEDSTATS add runtime overhead (diagnostic build).
+#   and fails the run if any of them is dropped by olddefconfig. enable_sched_debug=false forces SCHED_DEBUG/SCHEDSTATS off and gates that.
 #
 # EVIDENCE STANDARD: compile level (per-object, clang 18 on a scratch copy) plus the compile/link/config gates below.
 #   Nothing here is boot-, flash- or root-tested.
@@ -131,6 +131,11 @@ on:
         required: true
         default: false
         type: boolean
+      enable_sched_debug:
+        description: 'Scheduler debug + statistics (CONFIG_SCHED_DEBUG, SCHEDSTATS, DEBUG_FS). Diagnostic: adds runtime overhead. false = forced off.'
+        required: true
+        default: false
+        type: boolean
       enable_ksu_preinit:
         description: 'KernelSU-Next preinit runner (needs `make headers_install`; embeds a static runner PID 1 execs before userspace). false = build with KSU_NO_PREINIT as before.'
         required: true
@@ -163,7 +168,7 @@ on:
       toolchain:
         description: 'Toolchain (aosp = AOSP clang r547379 / Clang 20, aosp19 = AOSP clang r536225, clang-22.0.2-r596125 = clang 22.0.2, revision auto-resolved, neutron = Neutron clang (latest, or neutron_tag), neutron19 = Neutron 10032024)'
         required: true
-        default: 'aosp'
+        default: 'clang-22.0.2-r596125'
         type: choice
         options:
           - aosp
@@ -196,7 +201,7 @@ on:
       build_user:
         description: 'KBUILD_BUILD_USER'
         required: true
-        default: 'T0001'
+        default: 'X0001'
         type: string
       build_host:
         description: 'KBUILD_BUILD_HOST'
@@ -251,9 +256,9 @@ jobs:
       ENABLE_REKERNEL: ${{ inputs.enable_rekernel }}
       ENABLE_KSU_DEBUG: ${{ inputs.enable_ksu_debug }}
       ENABLE_KSU_PREINIT: ${{ inputs.enable_ksu_preinit }}
-      # Always-on feature constants (not inputs: the 25-input ceiling). Set to 'false' to drop a feature; the gates follow the value.
+      # BBR stays an always-on constant (no input slot left). Set to 'false' to drop it; the gates follow the value.
       ENABLE_BBR: 'true'
-      ENABLE_SCHED_DEBUG: 'true'
+      ENABLE_SCHED_DEBUG: ${{ inputs.enable_sched_debug }}
       IN_BASE_DEFCONFIG: ${{ inputs.base_defconfig }}
       LTO_MODE: ${{ inputs.lto_mode }}
       IN_CONFIG_FRAGMENTS: ${{ inputs.config_fragments }}
@@ -5987,6 +5992,9 @@ jobs:
           # Scheduler debug + statistics (SCHED_DEBUG/SCHEDSTATS depend on DEBUG_KERNEL && PROC_FS).
           if [ "$ENABLE_SCHED_DEBUG" = "true" ]; then
             ./scripts/config --file out/.config -e DEBUG_KERNEL -e PROC_FS -e SCHED_DEBUG -e SCHEDSTATS -e DEBUG_FS
+          else
+            # DEBUG_KERNEL / DEBUG_FS are general infrastructure and are left to the base config.
+            ./scripts/config --file out/.config -d SCHED_DEBUG -d SCHEDSTATS
           fi
           ./scripts/config --file out/.config --set-str LOCALVERSION "$BRAND" -d LOCALVERSION_AUTO
           case "$LTO_MODE" in
@@ -6075,6 +6083,9 @@ jobs:
             must CONFIG_SCHEDSTATS=y
             must CONFIG_DEBUG_FS=y
             echo "::warning::SCHED_DEBUG/SCHEDSTATS build: scheduler diagnostics add runtime overhead."
+          else
+            mustnot 'CONFIG_SCHED_DEBUG=[ym]'
+            mustnot 'CONFIG_SCHEDSTATS=[ym]'
           fi
           grep -E '^(# )?CONFIG_(TCP_CONG_ADVANCED|TCP_CONG_BBR|DEFAULT_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|DEBUG_KERNEL|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS)[= ]' out/.config || true
           grep -E '^(# )?CONFIG_(KPROBES|KPROBE_EVENTS|KRETPROBES|KSU|KSU_SUSFS|NOMOUNT|BBG|REKERNEL|LSM|LTO_CLANG|THINLTO|CFI_CLANG|CGROUP_FREEZER|MACH_SONY_|BUILD_ARM64_APPENDED|LOCALVERSION)[A-Z_]*[= ]' out/.config
@@ -6151,9 +6162,14 @@ jobs:
           source "$RUNNER_TEMP/make-args.sh"
           : > "$ART/build.log"
           jobs="$(nproc)"
-          # Live memory telemetry in the step log (survives a killed runner, unlike artifacts).
-          ( while sleep 30; do echo "[mem] $(date -u +%T) $(free -m | awk '/^Mem:/{printf "used=%sM avail=%sM ",$3,$7} /^Swap:/{printf "swap_used=%sM",$3}') top: $(ps -eo rss=,comm= --sort=-rss | head -1 | awk '{printf "%dM %s",$1/1024,$2}')"; done ) &
-          SAMPLER=$!
+
+          # Reduced logging: suppress recipe echo only. Compiler warnings and errors
+          # still go to stdout/stderr and are captured in build.log by tee.
+          export MAKEFLAGS="${MAKEFLAGS:-} -s --no-print-directory"
+
+          # Two low-noise memory samples replace the 30-second sampler.
+          echo "[mem] start $(date -u +%T) $(free -m | awk '/^Mem:/{printf "used=%sM avail=%sM ",$3,$7} /^Swap:/{printf "swap_used=%sM",$3}')"
+
           {
             echo "=== clang: $(clang --version | head -1)"
             echo "=== make kernelversion: $(make "${MAKE_ARGS[@]}" -s kernelversion)"
@@ -6167,8 +6183,11 @@ jobs:
             fi &&
             make -j"$jobs" "${MAKE_ARGS[@]}" Image.gz-dtb
           } 2>&1 | tee -a "$ART/build.log"
+
           rc="${PIPESTATUS[0]}"
-          kill "$SAMPLER" 2>/dev/null || true
+
+          echo "[mem] end   $(date -u +%T) $(free -m | awk '/^Mem:/{printf "used=%sM avail=%sM ",$3,$7} /^Swap:/{printf "swap_used=%sM",$3}')"
+
           [ "$rc" -eq 0 ] || { echo "::error::kernel build failed (exit $rc); see build.log in the artifacts"; exit "$rc"; }
 
       - name: Verify outputs, brand, config and linked features; collect artifacts
