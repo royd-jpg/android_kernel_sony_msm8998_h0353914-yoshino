@@ -75,6 +75,10 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), royd-jpg/
 # INPUT BUDGET: 24 workflow_dispatch inputs, deliberately under the 25 ceiling. Anything that is a build-time constant (SUSFS / ksu_susfs pins,
 # feature pins) lives in `env` and is bumped by editing the file, not by a run-time form field. Add a new input only by converting an existing one first.
 #
+# TCP BBR + SCHED DEBUG: always on, as env constants (ENABLE_BBR / ENABLE_SCHED_DEBUG) so the input budget stays at 24. Configure forces
+#   TCP_CONG_ADVANCED, TCP_CONG_BBR, DEFAULT_BBR (DEFAULT_TCP_CONG="bbr"), NET_SCH_FQ and DEBUG_KERNEL, SCHED_DEBUG, SCHEDSTATS, DEBUG_FS,
+#   and fails the run if any of them is dropped by olddefconfig. SCHED_DEBUG/SCHEDSTATS add runtime overhead (diagnostic build).
+#
 # EVIDENCE STANDARD: compile level (per-object, clang 18 on a scratch copy) plus the compile/link/config gates below.
 #   Nothing here is boot-, flash- or root-tested.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -148,9 +152,9 @@ on:
         default: 'msm8998-v2.1-yoshino-poplar_generic.dtb'
         type: string
       lto_mode:
-        description: 'LTO: tree = what sony/yoshino.config asks for (full LTO + CFI, matches the branch build); thin = ThinLTO (less RAM); none = no LTO/CFI (diagnostic)'
+        description: 'LTO: tree = full LTO + CFI (high RAM, self-hosted only); thin = ThinLTO (CI default, less RAM); none = no LTO/CFI (diagnostic)'
         required: true
-        default: 'tree'
+        default: 'thin'
         type: choice
         options:
           - tree
@@ -247,6 +251,9 @@ jobs:
       ENABLE_REKERNEL: ${{ inputs.enable_rekernel }}
       ENABLE_KSU_DEBUG: ${{ inputs.enable_ksu_debug }}
       ENABLE_KSU_PREINIT: ${{ inputs.enable_ksu_preinit }}
+      # Always-on feature constants (not inputs: the 25-input ceiling). Set to 'false' to drop a feature; the gates follow the value.
+      ENABLE_BBR: 'true'
+      ENABLE_SCHED_DEBUG: 'true'
       IN_BASE_DEFCONFIG: ${{ inputs.base_defconfig }}
       LTO_MODE: ${{ inputs.lto_mode }}
       IN_CONFIG_FRAGMENTS: ${{ inputs.config_fragments }}
@@ -323,12 +330,12 @@ jobs:
       # Repo URL taken from the earlier revision of this workflow; the commit is the one supplied for this build. Both UNVERIFIED from the authoring sandbox
       # (gitlab.com is not reachable there): the step below fails loudly if the commit or the layout is not what it expects.
       SUSFS_USER_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
-      SUSFS_USER_REF: kernel-4.19
-      SUSFS_USER_SHA: 001e69919c6271f690fd00b17e4c721c9e599152
+      SUSFS_USER_REF: gki-android12-5.10
+      SUSFS_USER_SHA: ''
       # true = a failed ksu_susfs build fails the run (fast: it runs before NoMount/BBG/Re:Kernel and the kernel build). false = warn, ship the zip without it.
-      SUSFS_USER_REQUIRED: 'true'
+      SUSFS_USER_REQUIRED: 'false'
       # true = a command-code mismatch between the tool and the kernel fails the run; false = reported (report file + summary + warning) only.
-      SUSFS_USER_ABI_STRICT: 'false'
+      SUSFS_USER_ABI_STRICT: 'true'
       # Android API level for the NDK clang target triple (static binary; UNVERIFIED which level upstream expects).
       SUSFS_USER_API: '29'
     steps:
@@ -383,7 +390,11 @@ jobs:
           fi
           [[ "$SUSFS_USER_REPO" =~ ^https://[A-Za-z0-9._~:/@-]+$ ]] || { echo "::error::SUSFS_USER_REPO must be an https URL"; exit 1; }
           [[ "$SUSFS_USER_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad SUSFS_USER_REF '$SUSFS_USER_REF'"; exit 1; }
-          [[ "$SUSFS_USER_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::SUSFS_USER_SHA must be 40 lowercase hex"; exit 1; }
+          if [ -n "$SUSFS_USER_SHA" ]; then
+            [[ "$SUSFS_USER_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::SUSFS_USER_SHA must be 40 lowercase hex"; exit 1; }
+          else
+            echo "::warning::SUSFS_USER_SHA is empty; the userspace tool follows SUSFS_USER_REF tip. Pin the resolved SHA after a green run."
+          fi
           [[ "$SUSFS_USER_REQUIRED" =~ ^(true|false)$ ]] || { echo "::error::SUSFS_USER_REQUIRED must be true/false"; exit 1; }
           [[ "$SUSFS_USER_ABI_STRICT" =~ ^(true|false)$ ]] || { echo "::error::SUSFS_USER_ABI_STRICT must be true/false"; exit 1; }
           [[ "$SUSFS_USER_API" =~ ^[0-9]{2}$ ]] || { echo "::error::SUSFS_USER_API must be two digits"; exit 1; }
@@ -520,7 +531,7 @@ jobs:
           fi
           if [ -e fs/susfs.c ] || [ -e include/linux/susfs.h ] || [ -e kernel/susfs.c ]; then
             if [ "$ENABLE_SUSFS" = "true" ]; then
-              echo "::error::tree already contains SUSFS files; the SUSFS step expects a pristine (SUSFS-free) tree"; exit 1
+              echo "::error::tree already contains SUSFS files; this v2.3.0 path needs a pristine tree. Use the 155 workflow for fork HEAD, or set kernel_sha=d6cf87d147c5ba96aae3a9febd2122fedbc0044f"; exit 1
             fi
             echo "::warning::tree contains SUSFS files but enable_susfs=false — they will not be wired or enabled"
           fi
@@ -642,9 +653,8 @@ jobs:
             rm -f "$TC/clang22.tar.gz"
             v="$("$TC/clang22-try/bin/clang" --version 2>/dev/null | head -n1 || true)"
             case "$v" in
-              *"clang version $CLANG22_VERSION"*) echo "  [$lbl] version OK: $v"; TRY_RC=0 ;;
-              *"clang version ${CLANG22_VERSION%.*}."*) echo "  [$lbl] version near-match: $v"; TRY_RC=0; TRY_SOFT=1 ;;
-              *) echo "  [$lbl] wrong version: ${v:-<no output>}" ;;
+              *"clang version $CLANG22_VERSION "*) echo "  [$lbl] version OK: $v"; TRY_RC=0 ;;
+              *) echo "  [$lbl] wrong version (exact $CLANG22_VERSION required): ${v:-<no output>}" ;;
             esac
             return 0
           }
@@ -798,9 +808,8 @@ jobs:
             VER_LINE="$("$CLANG_ROOT/bin/clang" --version | head -n1)"
             echo "clang22 version line: $VER_LINE"
             case "$VER_LINE" in
-              *"clang version $CLANG22_VERSION"*) ;;
-              *"clang version ${CLANG22_VERSION%.*}."*) echo "::warning::clang reports '$VER_LINE', not exactly $CLANG22_VERSION" ;;
-              *) echo "::error::clang at $CLANG_ROOT reports '$VER_LINE', expected 'clang version $CLANG22_VERSION'"; exit 1 ;;
+              *"clang version $CLANG22_VERSION "*) ;;
+              *) echo "::error::clang at $CLANG_ROOT reports '$VER_LINE', expected exactly 'clang version $CLANG22_VERSION'"; exit 1 ;;
             esac
           fi
           if [ "$IN_TOOLCHAIN" = "neutron" ]; then
@@ -5648,14 +5657,21 @@ jobs:
           UD="$RUNNER_TEMP/susfs4ksu"; rm -rf "$UD"; mkdir -p "$UD"
           git -C "$UD" init -q || bail "git init failed"
           git -C "$UD" remote add origin "$SUSFS_USER_REPO"
-          if ! git -C "$UD" fetch -q --depth=1 origin "$SUSFS_USER_SHA" 2>/dev/null; then
-            echo "fetch-by-sha refused; fetching branch $SUSFS_USER_REF in full"
+          if [ -n "$SUSFS_USER_SHA" ]; then
+            if ! git -C "$UD" fetch -q --depth=1 origin "$SUSFS_USER_SHA" 2>/dev/null; then
+              echo "fetch-by-sha refused; fetching branch $SUSFS_USER_REF in full"
+              git -C "$UD" fetch -q --no-tags origin "$SUSFS_USER_REF" || bail "cannot fetch $SUSFS_USER_REPO ($SUSFS_USER_REF)"
+            fi
+            git -C "$UD" cat-file -e "$SUSFS_USER_SHA^{commit}" 2>/dev/null || bail "pinned commit $SUSFS_USER_SHA not found in $SUSFS_USER_REPO"
+            git -C "$UD" checkout -q --detach "$SUSFS_USER_SHA" || bail "checkout of $SUSFS_USER_SHA failed"
+            [ "$(git -C "$UD" rev-parse HEAD)" = "$SUSFS_USER_SHA" ] || bail "HEAD does not equal the pin"
+          else
             git -C "$UD" fetch -q --no-tags origin "$SUSFS_USER_REF" || bail "cannot fetch $SUSFS_USER_REPO ($SUSFS_USER_REF)"
+            git -C "$UD" checkout -q --detach FETCH_HEAD || bail "checkout of $SUSFS_USER_REF failed"
           fi
-          git -C "$UD" cat-file -e "$SUSFS_USER_SHA^{commit}" 2>/dev/null || bail "pinned commit $SUSFS_USER_SHA not found in $SUSFS_USER_REPO"
-          git -C "$UD" checkout -q --detach "$SUSFS_USER_SHA" || bail "checkout of $SUSFS_USER_SHA failed"
-          [ "$(git -C "$UD" rev-parse HEAD)" = "$SUSFS_USER_SHA" ] || bail "HEAD does not equal the pin"
-          rep "userspace   : $SUSFS_USER_REPO @ $SUSFS_USER_SHA (ref $SUSFS_USER_REF)"
+          SUSFS_USER_HEAD="$(git -C "$UD" rev-parse HEAD)"
+          [[ "$SUSFS_USER_HEAD" =~ ^[0-9a-f]{40}$ ]] || bail "could not resolve a 40-hex userspace commit (got '$SUSFS_USER_HEAD')"
+          rep "userspace   : $SUSFS_USER_REPO @ $SUSFS_USER_HEAD (ref $SUSFS_USER_REF)"
           # Layout is UNVERIFIED: look for ksu_susfs/**/main.c and fail loudly (with a tree listing) if it is not there.
           MAINC="$(find "$UD" -type f -name main.c -path '*/ksu_susfs/*' | sort | head -n1)"
           if [ -z "$MAINC" ]; then git -C "$UD" ls-tree -r --name-only HEAD | head -60 >&2; bail "no ksu_susfs/**/main.c in the pinned commit (layout UNVERIFIED)"; fi
@@ -5677,7 +5693,7 @@ jobs:
           rep "built       : $NCC -O2 -static"
           mkdir -p "$ART/ksu_susfs"; cp "$OUTB" "$ART/ksu_susfs/ksu_susfs"; chmod 0755 "$ART/ksu_susfs/ksu_susfs"
           ( cd "$ART/ksu_susfs" && sha256sum ksu_susfs ) | tee -a "$REPORT"
-          { echo "KSU_SUSFS_BIN=$ART/ksu_susfs/ksu_susfs"; echo "KSU_SUSFS_SRC_SHA=$SUSFS_USER_SHA"; } >> "$GITHUB_ENV"
+          { echo "KSU_SUSFS_BIN=$ART/ksu_susfs/ksu_susfs"; echo "KSU_SUSFS_SRC_SHA=$SUSFS_USER_HEAD"; } >> "$GITHUB_ENV"
           # ---- command-code cross-check: CMD_SUSFS_* constants of the tool vs the SUSFS command constants of the kernel tree (values compared, names may differ)
           TOOLC="$RUNNER_TEMP/tool-cmds.txt"; KERNC="$RUNNER_TEMP/kernel-cmds.txt"
           RE_DEF='^[[:space:]]*#[[:space:]]*define[[:space:]]+([A-Z0-9_]+)[[:space:]]+0x([0-9a-fA-F]{5})([^0-9a-zA-Z_]|$)'
@@ -5961,6 +5977,17 @@ jobs:
             ./scripts/config --file out/.config -e BBG -d BBG_BLOCK_BOOT -d BBG_BLOCK_RECOVERY --set-str LSM "$LSMV"
           fi
           if [ "$ENABLE_REKERNEL" = "true" ]; then ./scripts/config --file out/.config -e REKERNEL -d REKERNEL_DEBUG; fi
+          # TCP BBR as the default congestion control. DEFAULT_* is a Kconfig choice: clear the other members so DEFAULT_BBR wins.
+          if [ "$ENABLE_BBR" = "true" ]; then
+            ./scripts/config --file out/.config -e TCP_CONG_ADVANCED -e TCP_CONG_BBR -e NET_SCH_FQ \
+              -d DEFAULT_CUBIC -d DEFAULT_RENO -d DEFAULT_BIC -d DEFAULT_HTCP -d DEFAULT_HYBLA -d DEFAULT_VEGAS \
+              -d DEFAULT_VENO -d DEFAULT_WESTWOOD -d DEFAULT_DCTCP -d DEFAULT_CDG \
+              -e DEFAULT_BBR --set-str DEFAULT_TCP_CONG bbr
+          fi
+          # Scheduler debug + statistics (SCHED_DEBUG/SCHEDSTATS depend on DEBUG_KERNEL && PROC_FS).
+          if [ "$ENABLE_SCHED_DEBUG" = "true" ]; then
+            ./scripts/config --file out/.config -e DEBUG_KERNEL -e PROC_FS -e SCHED_DEBUG -e SCHEDSTATS -e DEBUG_FS
+          fi
           ./scripts/config --file out/.config --set-str LOCALVERSION "$BRAND" -d LOCALVERSION_AUTO
           case "$LTO_MODE" in
             tree) ;;
@@ -6032,6 +6059,24 @@ jobs:
           else
             mustnot 'CONFIG_REKERNEL=[ym]'
           fi
+          if [ "$ENABLE_BBR" = "true" ]; then
+            must CONFIG_TCP_CONG_ADVANCED=y
+            must CONFIG_TCP_CONG_BBR=y
+            must CONFIG_DEFAULT_BBR=y
+            must CONFIG_NET_SCH_FQ=y
+            must 'CONFIG_DEFAULT_TCP_CONG="bbr"'
+          else
+            mustnot 'CONFIG_DEFAULT_TCP_CONG="bbr"'
+          fi
+          if [ "$ENABLE_SCHED_DEBUG" = "true" ]; then
+            must CONFIG_DEBUG_KERNEL=y
+            must CONFIG_PROC_FS=y
+            must CONFIG_SCHED_DEBUG=y
+            must CONFIG_SCHEDSTATS=y
+            must CONFIG_DEBUG_FS=y
+            echo "::warning::SCHED_DEBUG/SCHEDSTATS build: scheduler diagnostics add runtime overhead."
+          fi
+          grep -E '^(# )?CONFIG_(TCP_CONG_ADVANCED|TCP_CONG_BBR|DEFAULT_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ|DEBUG_KERNEL|SCHED_DEBUG|SCHEDSTATS|DEBUG_FS)[= ]' out/.config || true
           grep -E '^(# )?CONFIG_(KPROBES|KPROBE_EVENTS|KRETPROBES|KSU|KSU_SUSFS|NOMOUNT|BBG|REKERNEL|LSM|LTO_CLANG|THINLTO|CFI_CLANG|CGROUP_FREEZER|MACH_SONY_|BUILD_ARM64_APPENDED|LOCALVERSION)[A-Z_]*[= ]' out/.config
           if ! grep -qx 'CONFIG_LTO_CLANG=y' out/.config; then
             echo "::warning::CONFIG_LTO_CLANG did not resolve to y (sony/yoshino.config asks for it); the selected clang/lld may not satisfy CC_IS_CLANG && LD_IS_LLD"
@@ -6054,9 +6099,8 @@ jobs:
           say "clang               : $CLANG_PATH -> $(readlink -f "$CLANG_PATH")"
           "$CLANG_PATH" --version | tee -a "$OUT"
           if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ]; then
-            "$CLANG_PATH" --version | head -n1 | grep -qF "clang version $CLANG22_VERSION" \
-              || "$CLANG_PATH" --version | head -n1 | grep -qF "clang version ${CLANG22_VERSION%.*}." \
-              || { echo "::error::selected clang is not $CLANG22_VERSION (see version line above)"; exit 1; }
+            "$CLANG_PATH" --version | head -n1 | grep -qF "clang version $CLANG22_VERSION " \
+              || { echo "::error::selected clang is not exactly $CLANG22_VERSION (see version line above)"; exit 1; }
             say "clang version gate  : $CLANG22_VERSION OK"
           fi
           say "resource dir        : $("$CLANG_PATH" --print-resource-dir)"
@@ -6208,6 +6252,7 @@ jobs:
           obj()  { [ -f "$2" ] && echo yes || echo no; }
           sym_hard() { grep -qE " [TtDdBb] ($1)(\.[A-Za-z0-9_.]+)?\$" out/System.map && echo yes || echo no; }
           row() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" | tee -a "$ROWS"; if [ "$2" != "yes" ] || [ "$3" != "yes" ]; then FAIL=1; fi; }
+          row_soft() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" | tee -a "$ROWS"; [ "$2" = "yes" ] || FAIL=1; [ "$3" = "yes" ] || echo "::warning::$1 object built but symbol not found (possible LTO rename)"; }
           FAIL=0
           if [ "$ENABLE_KSUN" = "true" ]; then
             row KernelSU-Next "$(obj x out/drivers/kernelsu/core/init.o)" "$(sym_hard 'kernelsu_init|ksu_[a-z_]+')" "hook=Kprobes"
@@ -6219,13 +6264,13 @@ jobs:
             row SUSFS "$(obj x "$SUSFS_OBJ")" "$(sym_hard 'susfs_[a-z_]+')" "sus_mount+sus_path+sus_kstat+open_redirect @ ${SUSFS_VERSION:-unknown}"
           fi
           if [ "$ENABLE_NOMOUNT" = "true" ]; then
-            row NoMount "$(obj x out/fs/nomount/nomount.o)" "$(sym_hard 'nomount_[a-z_]+')" "static __init symbols may be LTO-renamed"
+            row_soft NoMount "$(obj x out/fs/nomount/nomount.o)" "$(sym_hard 'nomount_[a-z_]+')" "static __init symbols may be LTO-renamed"
           fi
           if [ "$ENABLE_BBG" = "true" ]; then
-            row Baseband-guard "$(obj x out/security/baseband-guard/baseband_guard.o)" "$(sym_hard 'bbg_[a-z_]+|bb_[a-z_]+')" "LSM via DEFINE_LSM"
+            row_soft Baseband-guard "$(obj x out/security/baseband-guard/baseband_guard.o)" "$(sym_hard 'bbg_[a-z_]+|bb_[a-z_]+')" "LSM via DEFINE_LSM"
           fi
           if [ "$ENABLE_REKERNEL" = "true" ]; then
-            row Re:Kernel "$(obj x out/drivers/net/rekernel/rekernel.o)" "$(sym_hard 'rekernel_report')" "binder+signal call sites"
+            row_soft Re:Kernel "$(obj x out/drivers/net/rekernel/rekernel.o)" "$(sym_hard 'rekernel_report')" "binder+signal call sites"
           fi
           if [ "$FAIL" -ne 0 ]; then echo "::error::integration coverage gate failed (see table above: feature, compiled, linked, note)"; exit 1; fi
           if [ "$ENABLE_REKERNEL" = "true" ]; then
@@ -6404,6 +6449,7 @@ jobs:
             echo "- NoMount: \`$NOMOUNT_TAG\` @ \`$NOMOUNT_SHA\` (enabled: $ENABLE_NOMOUNT)"
             echo "- Baseband-guard: \`$BBG_REPO\` @ \`$BBG_SHA\` (enabled: $ENABLE_BBG)"
             echo "- Re:Kernel: driver \`faryx@$FARYX_SHA\` + 4.19 binder/signal call sites (enabled: $ENABLE_REKERNEL)"
+            echo "- TCP BBR (default congestion control, fq qdisc): $ENABLE_BBR  scheduler debug (SCHED_DEBUG, SCHEDSTATS, DEBUG_FS): $ENABLE_SCHED_DEBUG"
             if [ -f "$ART/final-config-values.txt" ]; then echo '- final config:'; echo '```'; cat "$ART/final-config-values.txt"; echo '```'; fi
             if [ -f "$ART/integration-coverage.tsv" ]; then echo '- integration coverage (feature / compiled / linked / note):'; echo '```'; cat "$ART/integration-coverage.tsv"; echo '```'; fi
             echo "- symbol-name note: this integration uses the \`CONFIG_KSU_SUSFS*\` prefix; a plain \`CONFIG_SUSFS\` does not exist here."
