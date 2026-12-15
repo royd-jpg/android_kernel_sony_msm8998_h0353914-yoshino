@@ -863,7 +863,8 @@ struct cpr3_mmss_undervolt {
 	struct cpr3_regulator		*vreg;
 	struct cpr3_mmss_volt_limits	*stock;
 	struct cpr3_mmss_volt_limits	*undervolt;
-	bool				enabled;
+	/* Limits in use: stock, undervolt or a user curve */
+	struct cpr3_mmss_volt_limits	*cur;
 };
 
 /* MSM8998 has a single MMSS CPR controller with a single regulator. */
@@ -1062,7 +1063,10 @@ static void cpr3_mmss_init_undervolt(struct cpr3_regulator *vreg,
 	uv->vreg = vreg;
 	uv->stock = stock;
 	uv->undervolt = uv_lim;
-	uv->enabled = true;
+	uv->cur = devm_kmemdup(ctrl->dev, uv_lim,
+			vreg->corner_count * sizeof(*uv_lim), GFP_KERNEL);
+	if (!uv->cur)
+		goto free;
 	cpr3_mmss_set_volt_limits(vreg, uv_lim);
 	cpr3_mmss_uv = uv;
 	cpr3_info(vreg, "GPU undervolt enabled\n");
@@ -1073,10 +1077,52 @@ free:
 	kfree(range);
 }
 
+/* How far below the undervolt set a user curve may go. */
+#define CPR3_MMSS_CURVE_EXTRA_UNDERVOLT	40000
+
+static int cpr3_mmss_curve_min(struct cpr3_mmss_undervolt *uv, int i)
+{
+	return uv->undervolt[i].open_loop_volt - CPR3_MMSS_CURVE_EXTRA_UNDERVOLT;
+}
+
+/* Load limits[] into the hardware; the controller lock must be held. */
+static int cpr3_mmss_apply_limits(struct cpr3_mmss_undervolt *uv,
+				const struct cpr3_mmss_volt_limits *limits)
+{
+	struct cpr3_regulator *vreg = uv->vreg;
+	struct cpr3_controller *ctrl = vreg->thread->ctrl;
+	int rc = 0;
+
+	cpr3_mmss_set_volt_limits(vreg, limits);
+	if (vreg->vreg_enabled)
+		rc = cpr3_regulator_reapply_corners(ctrl);
+	if (rc) {
+		cpr3_err(vreg, "could not apply voltage limits, rc=%d\n", rc);
+		cpr3_mmss_set_volt_limits(vreg, uv->cur);
+		if (vreg->vreg_enabled)
+			cpr3_regulator_reapply_corners(ctrl);
+	} else {
+		memcpy(uv->cur, limits, vreg->corner_count * sizeof(*limits));
+	}
+
+	return rc;
+}
+
+/* 0: stock, 1: undervolt set, 2: user curve */
 static ssize_t gpu_undervolt_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%d\n", cpr3_mmss_uv->enabled);
+	struct cpr3_mmss_undervolt *uv = cpr3_mmss_uv;
+	struct cpr3_controller *ctrl = uv->vreg->thread->ctrl;
+	size_t size = uv->vreg->corner_count * sizeof(*uv->cur);
+	int mode;
+
+	mutex_lock(&ctrl->lock);
+	mode = !memcmp(uv->cur, uv->stock, size) ? 0
+		: !memcmp(uv->cur, uv->undervolt, size) ? 1 : 2;
+	mutex_unlock(&ctrl->lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", mode);
 }
 
 static ssize_t gpu_undervolt_store(struct device *dev,
@@ -1084,8 +1130,7 @@ static ssize_t gpu_undervolt_store(struct device *dev,
 				const char *buf, size_t count)
 {
 	struct cpr3_mmss_undervolt *uv = cpr3_mmss_uv;
-	struct cpr3_regulator *vreg = uv->vreg;
-	struct cpr3_controller *ctrl = vreg->thread->ctrl;
+	struct cpr3_controller *ctrl = uv->vreg->thread->ctrl;
 	bool enable;
 	int rc;
 
@@ -1094,29 +1139,86 @@ static ssize_t gpu_undervolt_store(struct device *dev,
 		return rc;
 
 	mutex_lock(&ctrl->lock);
-	if (enable != uv->enabled) {
-		cpr3_mmss_set_volt_limits(vreg,
-				enable ? uv->undervolt : uv->stock);
-		if (vreg->vreg_enabled)
-			rc = cpr3_regulator_reapply_corners(ctrl);
-		if (rc) {
-			cpr3_err(vreg, "could not apply voltage limits, rc=%d\n",
-				rc);
-			cpr3_mmss_set_volt_limits(vreg,
-				uv->enabled ? uv->undervolt : uv->stock);
-			if (vreg->vreg_enabled)
-				cpr3_regulator_reapply_corners(ctrl);
-		} else {
-			uv->enabled = enable;
-			cpr3_info(vreg, "GPU undervolt %s\n",
-				enable ? "enabled" : "disabled");
-		}
-	}
+	rc = cpr3_mmss_apply_limits(uv, enable ? uv->undervolt : uv->stock);
 	mutex_unlock(&ctrl->lock);
 
 	return rc ? rc : count;
 }
 static DEVICE_ATTR_RW(gpu_undervolt);
+
+/* One line per corner: "0 stock_uv undervolt_uv current_uv min_uv" */
+static ssize_t gpu_curve_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct cpr3_mmss_undervolt *uv = cpr3_mmss_uv;
+	struct cpr3_controller *ctrl = uv->vreg->thread->ctrl;
+	ssize_t len = 0;
+	int i;
+
+	mutex_lock(&ctrl->lock);
+	for (i = 0; i < uv->vreg->corner_count; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "0 %d %d %d %d\n",
+			uv->stock[i].open_loop_volt,
+			uv->undervolt[i].open_loop_volt,
+			uv->cur[i].open_loop_volt, cpr3_mmss_curve_min(uv, i));
+	mutex_unlock(&ctrl->lock);
+
+	return len;
+}
+
+/* One voltage in uV per corner, separated by spaces. */
+static ssize_t gpu_curve_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct cpr3_mmss_undervolt *uv = cpr3_mmss_uv;
+	struct cpr3_regulator *vreg = uv->vreg;
+	struct cpr3_controller *ctrl = vreg->thread->ctrl;
+	struct cpr3_mmss_volt_limits *lim;
+	const char *pos = buf;
+	int i, volt, used, rc = 0;
+
+	lim = kcalloc(vreg->corner_count, sizeof(*lim), GFP_KERNEL);
+	if (!lim)
+		return -ENOMEM;
+
+	for (i = 0; i < vreg->corner_count; i++) {
+		if (sscanf(pos, "%d%n", &volt, &used) != 1) {
+			rc = -EINVAL;
+			goto free;
+		}
+		pos += used;
+		volt = clamp(volt, cpr3_mmss_curve_min(uv, i),
+				uv->stock[i].open_loop_volt);
+		volt = CPR3_ROUND(volt, ctrl->step_volt);
+
+		/* The two presets keep their own ceiling and floor. */
+		if (volt == uv->stock[i].open_loop_volt) {
+			lim[i] = uv->stock[i];
+			continue;
+		}
+		lim[i] = uv->undervolt[i];
+		if (volt == lim[i].open_loop_volt)
+			continue;
+		lim[i].open_loop_volt = volt;
+		lim[i].ceiling_volt = volt;
+		lim[i].abs_ceiling_volt = max(volt, lim[i].abs_ceiling_volt);
+		lim[i].floor_volt = min(lim[i].floor_volt, volt);
+	}
+	if (*skip_spaces(pos)) {
+		rc = -EINVAL;
+		goto free;
+	}
+
+	mutex_lock(&ctrl->lock);
+	rc = cpr3_mmss_apply_limits(uv, lim);
+	mutex_unlock(&ctrl->lock);
+free:
+	kfree(lim);
+
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(gpu_curve);
 
 /**
  * cpr3_mmss_init_thread() - perform all steps necessary to initialize the
@@ -1511,6 +1613,8 @@ static int cpr3_mmss_regulator_probe(struct platform_device *pdev)
 
 	if (cpr3_mmss_uv && cpr3_mmss_uv->vreg->thread->ctrl == ctrl) {
 		rc = device_create_file(dev, &dev_attr_gpu_undervolt);
+		if (!rc)
+			rc = device_create_file(dev, &dev_attr_gpu_curve);
 		if (rc)
 			cpr3_err(ctrl, "unable to create gpu_undervolt attribute, rc=%d\n",
 				rc);
@@ -1529,6 +1633,7 @@ static int cpr3_mmss_regulator_remove(struct platform_device *pdev)
 	struct cpr3_controller *ctrl = platform_get_drvdata(pdev);
 
 	if (cpr3_mmss_uv && cpr3_mmss_uv->vreg->thread->ctrl == ctrl) {
+		device_remove_file(&pdev->dev, &dev_attr_gpu_curve);
 		device_remove_file(&pdev->dev, &dev_attr_gpu_undervolt);
 		cpr3_mmss_uv = NULL;
 	}
