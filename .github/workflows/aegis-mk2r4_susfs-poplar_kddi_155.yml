@@ -16,7 +16,7 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), royd-jpg/
 #   * `defconfig` alone does not select ARCH_MSM8998/SELinux; vendor/msm8998-perf_defconfig + sony/yoshino.config +
 #     sony/poplar.config resolves to MACH_SONY_POPLAR=y, SECURITY_SELINUX=y, KPROBES=y, KSU=y.
 #
-# SUSFS (File B, in-tree): the fork HEAD 1c2f0c37ce775489463a70d91502b03b79fb10cb already contains an in-tree SUSFS port (fs/susfs.c,
+# SUSFS (File B, in-tree): the pinned commit 1c2f0c37ce775489463a70d91502b03b79fb10cb already contains the in-tree SUSFS 1.5.5 port (fs/susfs.c,
 # include/linux/susfs.h, fs/Kconfig + fs/Makefile wiring, hooks in fs/*, fs/proc/*, fs/overlayfs/*, mm/memory.c, kernel/{sys,kallsyms}.c, and
 # CONFIG_KSU_SUSFS=y in arch/arm64/configs/sony/yoshino.config). Nothing is patched or fetched for SUSFS here. Checked against the fork's own sources:
 #   * fs/Kconfig defines exactly ONE SUSFS symbol: KSU_SUSFS (depends on KSU=y && MMU). The CONFIG_KSU_SUSFS_* names inside fs/susfs.c are only the
@@ -26,7 +26,13 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), royd-jpg/
 # The "Verify in-tree SUSFS" step re-derives the symbol list from fs/Kconfig on every run, writes it to a generated config fragment, and the Configure
 # step then asserts every derived symbol is =y after olddefconfig. A hard failure, never a silent drop.
 #
-# Kernel pin: kernel_sha defaults to the fork HEAD 1c2f0c37ce775489463a70d91502b03b79fb10cb (the build aborts if the checkout differs).
+# Kernel pin: kernel_sha defaults to 1c2f0c37ce775489463a70d91502b03b79fb10cb (the build aborts if the checkout differs). As of 2026-12-16 this is no
+#   longer the tip of lineage-24.0_ksu (tip: 28abe2f6).
+#
+# KernelSU-Next / SUSFS pins vs upstream commit a7327b5fb2cd94e03bbb781ea40c2968a817c083 (h0353914-yoshino, "fs: Add SUSFS 1.5.5 compatible support
+#   for Yoshino"): the commit changes no gitlink, .gitmodules or workflow line, so no pin moved. The 21 files it touches are identical in 1c2f0c37
+#   (in-tree SUSFS 1.5.5 ABI + 1.5.12 feature-string), the KernelSU-Next gitlink at both commits is e5f5ec99, and its message names the same
+#   susfs4ksu kernel-4.19 commit as SUSFS_USER_SHA.
 #
 # TOOLCHAIN: default is AOSP clang r547379 (Clang 20, input value `aosp`).
 #
@@ -44,8 +50,12 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), royd-jpg/
 # catalogue's latest.txt when it is empty. The clang version and the archive sha256 are read from <tag>-info.txt; a sha256 mismatch is fatal. `neutron19` stays a
 # separate, pinned entry (10032024).
 #
-# INPUT BUDGET: 24 workflow_dispatch inputs, deliberately under the 25 ceiling. Anything that is a build-time constant (SUSFS / ksu_susfs pins,
+# INPUT BUDGET: 25 workflow_dispatch inputs = the GitHub ceiling (enable_sched_debug took the last slot). Anything that is a build-time constant (SUSFS / ksu_susfs pins,
 # feature pins) lives in `env` and is bumped by editing the file, not by a run-time form field. Add a new input only by converting an existing one first.
+#
+# TCP BBR + SCHED DEBUG: BBR is always on (env constant ENABLE_BBR); scheduler debug is the enable_sched_debug input. The step
+#   'Configure TCP BBR + scheduler debug' merges a fragment into out/.config, re-runs olddefconfig with the build's own MAKE_ARGS (without them
+#   Kconfig loses CC_IS_CLANG and silently drops LTO/CFI) and gates the symbols. false = SCHED_DEBUG/SCHEDSTATS forced off.
 #
 # EVIDENCE STANDARD: compile level (per-object, clang 18 on a scratch copy) plus the compile/link/config gates below.
 #   Nothing here is boot-, flash- or root-tested.
@@ -99,6 +109,11 @@ on:
         required: true
         default: false
         type: boolean
+      enable_sched_debug:
+        description: 'Scheduler debug + statistics (CONFIG_SCHED_DEBUG, SCHEDSTATS, DEBUG_FS). Diagnostic: adds runtime overhead. false = forced off.'
+        required: true
+        default: false
+        type: boolean
       enable_ksu_preinit:
         description: 'KernelSU-Next preinit runner (needs `make headers_install`; embeds a static runner PID 1 execs before userspace). false = build with KSU_NO_PREINIT as before.'
         required: true
@@ -131,7 +146,7 @@ on:
       toolchain:
         description: 'Toolchain (aosp = AOSP clang r547379 / Clang 20, aosp19 = AOSP clang r536225, clang-22.0.2-r596125 = clang 22.0.2, revision auto-resolved, neutron = Neutron clang (latest, or neutron_tag), neutron19 = Neutron 10032024)'
         required: true
-        default: 'aosp'
+        default: 'clang-22.0.2-r596125'
         type: choice
         options:
           - aosp
@@ -164,7 +179,7 @@ on:
       build_user:
         description: 'KBUILD_BUILD_USER'
         required: true
-        default: 'T0001'
+        default: 'X0001'
         type: string
       build_host:
         description: 'KBUILD_BUILD_HOST'
@@ -179,7 +194,7 @@ on:
       build_date:
         description: "Build timestamp, date(1) style e.g. 'Wed Oct 28 12:00:00 UTC 2026', or 'Now'. Empty = fixed default (reproducible)."
         required: false
-        default: 'Thu Dec 10 02:10:27 CST 2026'
+        default: 'Wed Dec 16 01:38:11 CST 2026'
         type: string
       ak3_ref:
         description: "AnyKernel3 upstream branch or tag (osm0sis/AnyKernel3). Resolved commit is logged. Default master is mutable."
@@ -218,6 +233,9 @@ jobs:
       ENABLE_REKERNEL: ${{ inputs.enable_rekernel }}
       ENABLE_KSU_DEBUG: ${{ inputs.enable_ksu_debug }}
       ENABLE_KSU_PREINIT: ${{ inputs.enable_ksu_preinit }}
+      # BBR stays an always-on constant (no extra input slot). Set to 'false' to drop it; the gates follow the value.
+      ENABLE_BBR: 'true'
+      ENABLE_SCHED_DEBUG: ${{ inputs.enable_sched_debug }}
       IN_BASE_DEFCONFIG: ${{ inputs.base_defconfig }}
       LTO_MODE: ${{ inputs.lto_mode }}
       IN_CONFIG_FRAGMENTS: ${{ inputs.config_fragments }}
@@ -1190,6 +1208,56 @@ jobs:
           grep -E '^(# )?CONFIG_(KPROBES|KPROBE_EVENTS|KRETPROBES|KSU|KSU_SUSFS|NOMOUNT|BBG|REKERNEL|LSM|LTO_CLANG|THINLTO|CFI_CLANG|CGROUP_FREEZER|MACH_SONY_|BUILD_ARM64_APPENDED|LOCALVERSION)[A-Z_]*[= ]' out/.config
           if ! grep -qx 'CONFIG_LTO_CLANG=y' out/.config; then
             echo "::warning::CONFIG_LTO_CLANG did not resolve to y (sony/yoshino.config asks for it); the selected clang/lld may not satisfy CC_IS_CLANG && LD_IS_LLD"
+          fi
+
+      - name: Configure TCP BBR + scheduler debug
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/make-args.sh"
+          frag="$RUNNER_TEMP/aegis-bbr-sched.fragment"
+          : > "$frag"
+          if [ "${ENABLE_BBR}" = "true" ]; then
+            cat >> "$frag" <<'EOF'
+          CONFIG_TCP_CONG_ADVANCED=y
+          CONFIG_TCP_CONG_BBR=y
+          CONFIG_DEFAULT_BBR=y
+          CONFIG_DEFAULT_TCP_CONG="bbr"
+          CONFIG_NET_SCH_FQ=y
+          EOF
+          fi
+          if [ "${ENABLE_SCHED_DEBUG}" = "true" ]; then
+            cat >> "$frag" <<'EOF'
+          CONFIG_DEBUG_KERNEL=y
+          CONFIG_SCHED_DEBUG=y
+          CONFIG_SCHEDSTATS=y
+          CONFIG_DEBUG_FS=y
+          EOF
+          else
+            cat >> "$frag" <<'EOF'
+          # CONFIG_SCHED_DEBUG is not set
+          # CONFIG_SCHEDSTATS is not set
+          EOF
+          fi
+          scripts/kconfig/merge_config.sh -m -O out out/.config "$frag"
+          make "${MAKE_ARGS[@]}" olddefconfig </dev/null
+          if [ "${ENABLE_BBR}" = "true" ]; then
+            grep -q '^CONFIG_TCP_CONG_ADVANCED=y' out/.config
+            grep -q '^CONFIG_TCP_CONG_BBR=y' out/.config
+            grep -q '^CONFIG_DEFAULT_BBR=y' out/.config
+            grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"' out/.config
+            grep -q '^CONFIG_NET_SCH_FQ=y' out/.config
+          fi
+          if [ "${ENABLE_SCHED_DEBUG}" = "true" ]; then
+            for sym in DEBUG_KERNEL SCHED_DEBUG SCHEDSTATS DEBUG_FS; do
+              grep -q "^CONFIG_${sym}=y" out/.config
+            done
+          else
+            if grep -qE '^CONFIG_(SCHED_DEBUG|SCHEDSTATS)=y' out/.config; then
+              echo "::error::SCHED_DEBUG/SCHEDSTATS still enabled with enable_sched_debug=false"; exit 1
+            fi
           fi
 
       - name: Verify toolchain resolution (compiler, linker, GNU cross tools)
