@@ -26,13 +26,18 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), royd-jpg/
 # The "Verify in-tree SUSFS" step re-derives the symbol list from fs/Kconfig on every run, writes it to a generated config fragment, and the Configure
 # step then asserts every derived symbol is =y after olddefconfig. A hard failure, never a silent drop.
 #
-# Kernel pin: kernel_sha defaults to a7327b5fb2cd94e03bbb781ea40c2968a817c083 (the fixed upstream SUSFS 1.5.5 basis commit, not a moving branch tip;
-#   the build aborts if the checkout differs).
+# Kernel pin: kernel_sha defaults to the fixed upstream SUSFS 1.5.5 basis commit a7327b5fb2cd94e03bbb781ea40c2968a817c083
+#   (h0353914-yoshino, "fs: Add SUSFS 1.5.5 compatible support for Yoshino"), NOT a moving branch tip. The build aborts if the checkout
+#   differs. The lineage-24.0_ksu tip (28abe2f6 as of 2026-12-16) is deliberately not the pin. The checkout stays on the royd-jpg fork with
+#   ref = the SHA. UNVERIFIED: that a7327b5f is reachable from that fork; if actions/checkout reports "commit not found", change ONLY the
+#   checkout `repository:` line to h0353914-yoshino/android_kernel_sony_msm8998 (UNVERIFIED there: the lineage-24.0_ksu branch and the
+#   NoMount / Re:Kernel integration points).
 #
-# KernelSU-Next / SUSFS pins at commit a7327b5fb2cd94e03bbb781ea40c2968a817c083 (h0353914-yoshino, "fs: Add SUSFS 1.5.5 compatible support
-#   for Yoshino"): the commit changes no gitlink, .gitmodules or workflow line, so no pin moved. It provides the in-tree SUSFS 1.5.5 ABI + 1.5.12
-#   feature-string, the KernelSU-Next gitlink is e5f5ec99, and its message names the same susfs4ksu kernel-4.19 commit as SUSFS_USER_SHA (UNVERIFIED
-#   directly against upstream in this authoring environment).
+# KernelSU-Next / SUSFS pins vs a7327b5f: an earlier comparison in this file recorded that the commit changes no gitlink, .gitmodules or
+#   workflow line, that the 21 files it touches were already identical in the previously pinned fork commit (in-tree SUSFS 1.5.5 ABI +
+#   1.5.12 feature-string), and that the KernelSU-Next gitlink at both commits is e5f5ec99. That comparison is not re-verified here, and it
+#   does not explain the earlier "CMD: '0x555e1' SUSFS operation not supported" result (0x555e1 = SUSFS_SHOW_VERSION; ksu_susfs left error=-1,
+#   i.e. susfs_prctl did not complete). UNVERIFIED: whether a7327b5f fixes it; only a run that answers `ksu_susfs show version` proves it.
 #
 # TOOLCHAIN: default is AOSP clang r547379 (Clang 20, input value `aosp`).
 #
@@ -244,18 +249,18 @@ jobs:
       # KernelSU-Next `legacy` tip = the gitlink on lineage-24.0_ksu @ 4eaa6d137643 (git describe: v3.4.0-legacy-33-ge5f5ec99)
       KSUN_GITLINK_EXPECT: e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
       IN_KERNEL_SHA: ${{ inputs.kernel_sha }}
-      # SUSFS: the in-tree port at commit a7327b5f. No external SUSFS source is fetched. SUSFS_SYMBOLS_ENABLE and SUSFS_VERSION are derived at run time
+      # SUSFS: the in-tree port at the pinned commit a7327b5f. No external SUSFS source is fetched. SUSFS_SYMBOLS_ENABLE and SUSFS_VERSION are derived at run time
       # by the 'Verify in-tree SUSFS' step (from fs/Kconfig and fs/susfs.c) and exported through GITHUB_ENV.
       SUSFS_FLAVOUR: in-tree SUSFS 1.5.5 port (a7327b5f)
+      # NoMount: upstream kernel/src builds on 4.19.325 without any compat patch (verified at compile level)
       # NoMount stays enabled so the resulting kernel can be used with Hybrid Mount.
       # Pins are unchanged from the working Mk2r4 workflow.
-      # NoMount: upstream kernel/src builds on 4.19.325 without any compat patch (verified at compile level)
       NOMOUNT_REPO: https://github.com/maxsteeel/nomount.git
       NOMOUNT_TAG: v2.3.0-720
       NOMOUNT_SHA: ab93ee32a589ccb021257b3c1f280e058520d844
       NOMOUNT_PROTO: 23
-      # Baseband-guard stays enabled; upstream main pin is unchanged.
       # Baseband-guard: upstream (vc-teahouse), main @ 2026-11-23. The tree has DEFINE_LSM + LSM blobs, so no SELinux patch is needed.
+      # Baseband-guard stays enabled; upstream main pin is unchanged.
       BBG_REPO: https://github.com/vc-teahouse/Baseband-guard.git
       BBG_SHA: 48d9fdea643bcb41d204541400e9d8656b97a54f
       # Re:Kernel: in-tree driver (drivers/net/rekernel) from faryx@a9b98d40, plus 4.19 binder/signal call sites (Sakion's LKM is GKI-only)
@@ -760,7 +765,7 @@ jobs:
           set -euo pipefail
           cd "$KDIR"
           mkdir -p "$ART"
-          [ -f fs/susfs.c ] || { echo "::error::fs/susfs.c missing: this workflow builds a tree that must contain the pinned a7327b5f SUSFS port"; exit 1; }
+          [ -f fs/susfs.c ] || { echo "::error::fs/susfs.c missing: the tree must contain the pinned a7327b5f SUSFS port (in-tree SUSFS 1.5.5)"; exit 1; }
           [ -f include/linux/susfs.h ] || { echo "::error::include/linux/susfs.h missing"; exit 1; }
           grep -qE 'obj-\$\(CONFIG_KSU_SUSFS\)[[:space:]]*\+=[[:space:]]*susfs\.o' fs/Makefile || { echo "::error::fs/Makefile does not build susfs.o"; exit 1; }
           grep -qE '^[[:space:]]*#[[:space:]]*define[[:space:]]+SUSFS_PRCTL[[:space:]]+0xdeadbeef' include/linux/susfs.h || { echo "::error::SUSFS_PRCTL 0xdeadbeef not defined in include/linux/susfs.h"; exit 1; }
